@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] – 2026-12-05
+
+### Fixed
+
+- **Volume Total / Volume Used (HR) were about 8x too small.** The HR-MIB volume used a hard-coded 512-byte block size and storage index 57. The real block size on the EX2 Ultra is 4096 bytes, so a 3.6 TB volume showed as 458 GiB. The volume is now found by its mount point (`/mnt/HD/...`) and the block size is read from the NAS.
+- **Disk Health always showed "Normal".** Firmware 5.x does not implement the disk status column, and missing values were silently mapped to "Normal". The Health sensor is now only created when the NAS actually reports a status. Existing Health entities on such firmware can be deleted.
+- **RAID Level showed `raid1`** on firmware 5.x. It now shows `RAID 1` (both the old numeric and the new string format are mapped).
+- **System Uptime** now uses the host uptime (`hrSystemUptime`) instead of the SNMP agent uptime, which resets whenever snmpd restarts.
+- No more "blocking call inside the event loop" warnings: pysnmp MIBs are now loaded in an executor thread, like the core SNMP integration does.
+- Adding the same NAS twice is now rejected (`already_configured`). Existing entries are migrated automatically.
+
+### Added
+
+- **CPU Usage** (average of all cores), **Load Average** 1/5/15 min.
+- **RAM Usage (%)** and **RAM Available** — calculated without buffers/cache, like `free` shows it. (*RAM Used* still includes cache.)
+- **Swap Usage (%)**.
+- **Download Rate / Upload Rate** in Mbit/s, derived from the 64-bit interface counters.
+- **Active TCP Connections**, **Last Boot** (timestamp), **Firmware Version**.
+- **Binary sensors:** Fan (running), LAN Link, and service status for SMB, NFS, SSH, FTP, DLNA (AFP, Plex and iTunes are disabled by default), detected from the NAS process list.
+- Device page now shows firmware version, MAC address and a link to the NAS web UI.
+- Volume name and filesystem as attributes on *Volume Total Size*; vendor, model and serial as attributes on each disk temperature sensor.
+- **Diagnostics** download (credentials and serial numbers are redacted).
+
+### Improved
+
+- **Much fewer SNMP requests.** Scalars are fetched with multi-OID GETs and tables with GETBULK: a full update now takes about 10 round trips (~0.3 s) instead of one request per sensor.
+- Diagnostic sensors (errors, discards, LAN speed, RAID level, totals, uptime, …) are now in the *Diagnostic* section of the device page.
+
+---
+
 ## [1.0.0] – 2026-03-24 🎉 First Full Release
 
 ### Fixed

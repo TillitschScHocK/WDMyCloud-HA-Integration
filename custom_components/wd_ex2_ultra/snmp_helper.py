@@ -1,13 +1,19 @@
-"""Async SNMP helper for WD MyCloud EX2 Ultra.
+"""Async SNMP client for WD MyCloud EX2 Ultra.
 
 Uses pysnmp.hlapi.v3arch.asyncio (pysnmp>=7.1.22),
 the same API as the HA core SNMP integration.
+
+All scalar OIDs are fetched with a handful of multi-OID GET requests and
+all tables with GETBULK, so one update cycle needs roughly 10 round trips
+instead of one request per sensor.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import re
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.exceptions import HomeAssistantError
@@ -16,19 +22,23 @@ from .const import (
     CONF_SNMP_VERSION, CONF_COMMUNITY, CONF_USERNAME,
     CONF_AUTH_PROTOCOL, CONF_AUTH_PASSWORD,
     CONF_PRIV_PROTOCOL, CONF_PRIV_PASSWORD,
-    SNMP_VERSION_V2C, RAID_LEVEL_MAP,
+    SNMP_VERSION_V2C, RAID_LEVEL_MAP, IF_OPER_STATUS_MAP, DISK_STATUS_MAP,
+    WD_DISK_COL_NUM, WD_DISK_COL_VENDOR, WD_DISK_COL_MODEL,
+    WD_DISK_COL_SERIAL, WD_DISK_COL_TEMPERATURE,
+    WD_DISK_COL_CAPACITY, WD_DISK_COL_STATUS,
+    HR_STORAGE_DESCR, HR_STORAGE_UNITS, HR_STORAGE_SIZE, HR_STORAGE_USED,
+    HR_SWRUN_NAME, OID_HR_UPTIME, OID_SYS_UPTIME,
+    SERVICES, EXTRA_OIDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-SNMP_TIMEOUT      = 5
-SNMP_RETRIES      = 1
-SNMP_PORT         = 161
-MAX_WALK_ITERS    = 100
-
-# Max simultaneous SNMP GET requests per update cycle.
-# Keeps the WD NAS SNMP daemon from being overwhelmed.
-SNMP_CONCURRENCY  = 5
+SNMP_TIMEOUT    = 5
+SNMP_RETRIES    = 1
+SNMP_PORT       = 161
+GET_CHUNK       = 10    # OIDs per GET PDU (keeps PDUs small for the NAS)
+BULK_REPS       = 25    # max-repetitions per GETBULK
+MAX_WALK_ROUNDS = 20    # hard stop for one table walk
 
 
 # ---------------------------------------------------------------------------
@@ -46,38 +56,28 @@ class SnmpLibraryMissing(HomeAssistantError):
 
 
 # ---------------------------------------------------------------------------
-# pysnmp cached import – resolved once at module level on first call
+# pysnmp cached import
 # ---------------------------------------------------------------------------
 
-_SNMP_IMPORTS: tuple | None = None
+_SNMP: dict[str, Any] | None = None
 
 
-def _get_snmp_imports() -> tuple:
-    global _SNMP_IMPORTS
-    if _SNMP_IMPORTS is not None:
-        return _SNMP_IMPORTS
+def _get_snmp_imports() -> dict[str, Any]:
+    global _SNMP
+    if _SNMP is not None:
+        return _SNMP
     try:
-        from pysnmp.hlapi.v3arch.asyncio import (
-            SnmpEngine, ContextData, UdpTransportTarget,
-            ObjectType, ObjectIdentity,
-            get_cmd, next_cmd,
-            CommunityData, UsmUserData,
-            usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
-            usmDESPrivProtocol, usmAesCfb128Protocol,
-        )
-        _SNMP_IMPORTS = (
-            SnmpEngine, ContextData, UdpTransportTarget,
-            ObjectType, ObjectIdentity,
-            get_cmd, next_cmd,
-            CommunityData, UsmUserData,
-            usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
-            usmDESPrivProtocol, usmAesCfb128Protocol,
-        )
-        return _SNMP_IMPORTS
+        from pysnmp.hlapi.v3arch import asyncio as hlapi
+        from pysnmp.proto.rfc1905 import EndOfMibView, NoSuchInstance, NoSuchObject
     except ImportError as err:
         raise SnmpLibraryMissing(
-            "pysnmp 7.1.22 is not installed. Restart Home Assistant after HACS installation."
+            "pysnmp is not installed. Restart Home Assistant after HACS installation."
         ) from err
+    _SNMP = {
+        "hlapi": hlapi,
+        "missing": (NoSuchObject, NoSuchInstance, EndOfMibView),
+    }
+    return _SNMP
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +107,7 @@ def _safe_float(raw: Any) -> float | None:
 
 def _tf_timeticks_to_seconds(raw: str) -> float | None:
     v = _safe_float(raw)
-    return round(v / 100, 1) if v is not None else None
+    return round(v / 100) if v is not None else None
 
 
 def _tf_hr_1k_blocks_to_mib(raw: str) -> float | None:
@@ -116,10 +116,9 @@ def _tf_hr_1k_blocks_to_mib(raw: str) -> float | None:
     return round(v / 1024, 1) if v is not None else None
 
 
-def _tf_hr_512b_blocks_to_gib(raw: str) -> float | None:
-    """hrStorageSize/Used with alloc_unit=512 B -> GiB."""
+def _tf_kib_to_mib(raw: str) -> float | None:
     v = _safe_float(raw)
-    return round(v * 512 / 1024 ** 3, 2) if v is not None else None
+    return round(v / 1024, 1) if v is not None else None
 
 
 def _tf_bps_to_mbit(raw: str) -> float | None:
@@ -128,86 +127,59 @@ def _tf_bps_to_mbit(raw: str) -> float | None:
 
 
 def _tf_if_oper_status(raw: str) -> str:
-    from .const import IF_OPER_STATUS_MAP
     return IF_OPER_STATUS_MAP.get(str(raw).strip(), raw)
 
 
 def _tf_fan_status_string(raw: str) -> str:
-    """Parse WD fan status string.
-
-    Raw value example: 'fan0: stop '
-    -> 'stop' in string means fan is stopped -> return 'Stopped'
-    -> anything else (running, spin up, ...) -> return 'Running'
-    """
-    s = str(raw).lower().strip()
-    if "stop" in s:
-        return "Stopped"
-    return "Running"
+    """'fan0: stop' -> 'Stopped', anything else -> 'Running'."""
+    return "Stopped" if "stop" in str(raw).lower() else "Running"
 
 
 def _tf_wd_temperature(raw: str) -> float | None:
-    """Parse 'Centigrade:48 Fahrenheit:118' or 'Centigrade:34' -> 48.0."""
+    """Parse 'Centigrade:48 \\tFahrenheit:118' or 'Centigrade:34' -> 48.0."""
     if not raw:
         return None
-    raw_s = str(raw)
-    m = re.search(r"[Cc]entigrade:\s*(\d+(?:\.\d+)?)", raw_s)
+    m = re.search(r"[Cc]entigrade:\s*(\d+(?:\.\d+)?)", str(raw))
     if m:
-        try:
-            return float(m.group(1))
-        except ValueError:
-            pass
-    return _safe_float(raw_s)
+        return float(m.group(1))
+    return _safe_float(raw)
 
 
 def _tf_wd_size_string_to_gib(raw: str) -> float | None:
-    """Convert WD size strings to GiB.
-
-    Examples:
-      '3.6T'    -> 3.6 * 1024        = 3686.4  GiB
-      '974.4G'  -> 974.4             GiB
-      '500M'    -> 500 / 1024        GiB
-      '1.5TB'   -> 1.5 * 1024        GiB
-      '4000 GB.'-> 4000.0            GB  (used for display, not this fn)
-    """
+    """Convert WD size strings ('3.6T', '974.4G', '500M') to GiB."""
     if not raw:
         return None
     s = str(raw).strip()
-    m = re.match(r"([\d.]+)\s*([TGMK]i?B?)", s, re.IGNORECASE)
+    m = re.match(r"([\d.]+)\s*([TGMK])?", s, re.IGNORECASE)
     if not m:
-        return _safe_float(s)
+        return None
     value = float(m.group(1))
-    unit  = m.group(2).upper().rstrip("B").rstrip("I")
-    if unit in ("T", "TB"):
-        return round(value * 1024, 2)
-    if unit in ("G", "GB"):
-        return round(value, 2)
-    if unit in ("M", "MB"):
-        return round(value / 1024, 2)
-    if unit in ("K", "KB"):
-        return round(value / 1024 / 1024, 2)
-    return round(value, 2)
+    factor = {"T": 1024, "G": 1, "M": 1 / 1024, "K": 1 / 1024 ** 2}.get(
+        (m.group(2) or "G").upper(), 1
+    )
+    return round(value * factor, 2)
 
 
 def _tf_wd_disk_capacity_gb(raw: str) -> float | None:
     """Parse WD disk capacity string like '4000 GB.' -> 4000.0 (GB)."""
     if not raw:
         return None
-    s = re.sub(r"[^\d.]", "", str(raw).strip())
     try:
-        return float(s)
+        return float(re.sub(r"[^\d.]", "", str(raw).strip().rstrip(".")))
     except ValueError:
         return None
 
 
 def _tf_wd_raid_level_map(raw: str) -> str:
-    """Map RAID level integer string to human-readable label."""
-    return RAID_LEVEL_MAP.get(str(raw).strip(), str(raw).strip())
+    """Map RAID level ('2' on older firmware, 'raid1' on 5.x) to a label."""
+    s = str(raw).strip()
+    return RAID_LEVEL_MAP.get(s.lower(), s)
 
 
 _TRANSFORMS = {
     "timeticks_to_seconds":  _tf_timeticks_to_seconds,
     "hr_1k_blocks_to_mib":   _tf_hr_1k_blocks_to_mib,
-    "hr_512b_blocks_to_gib": _tf_hr_512b_blocks_to_gib,
+    "kib_to_mib":            _tf_kib_to_mib,
     "bps_to_mbit":           _tf_bps_to_mbit,
     "if_oper_status_map":    _tf_if_oper_status,
     "fan_status_string":     _tf_fan_status_string,
@@ -215,10 +187,13 @@ _TRANSFORMS = {
     "wd_size_string_to_gib": _tf_wd_size_string_to_gib,
     "wd_disk_capacity_gb":   _tf_wd_disk_capacity_gb,
     "wd_raid_level_map":     _tf_wd_raid_level_map,
+    "string":                lambda raw: str(raw).strip() or None,
 }
 
 
-def _apply_transform(key: str | None, raw: str) -> Any:
+def _apply_transform(key: str | None, raw: str | None) -> Any:
+    if raw is None:
+        return None
     if key and key in _TRANSFORMS:
         return _TRANSFORMS[key](raw)
     v = _safe_float(raw)
@@ -226,248 +201,337 @@ def _apply_transform(key: str | None, raw: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# SNMP engine / target / auth builders
+# SNMP client
 # ---------------------------------------------------------------------------
 
-def _build_auth_data(imports: tuple, data: dict) -> Any:
-    (
-        SnmpEngine, ContextData, UdpTransportTarget,
-        ObjectType, ObjectIdentity,
-        get_cmd, next_cmd,
-        CommunityData, UsmUserData,
-        usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
-        usmDESPrivProtocol, usmAesCfb128Protocol,
-    ) = imports
+def _create_engine(hl: Any) -> Any:
+    """Create an SnmpEngine with all MIBs preloaded.
 
-    if data.get(CONF_SNMP_VERSION, SNMP_VERSION_V2C) == SNMP_VERSION_V2C:
-        return CommunityData(data.get(CONF_COMMUNITY, "public"), mpModel=1)
+    pysnmp loads MIB modules from disk lazily on the first request, which
+    blocks the event loop. Doing it here (called from an executor thread),
+    like the HA core snmp integration does, avoids that.
+    """
+    from pysnmp.smi import view
 
-    return UsmUserData(
-        data[CONF_USERNAME],
-        authKey=data.get(CONF_AUTH_PASSWORD, ""),
-        privKey=data.get(CONF_PRIV_PASSWORD, ""),
-        authProtocol={
-            "MD5": usmHMACMD5AuthProtocol,
-            "SHA": usmHMACSHAAuthProtocol,
-        }.get(data.get(CONF_AUTH_PROTOCOL, "MD5"), usmHMACMD5AuthProtocol),
-        privProtocol={
-            "DES": usmDESPrivProtocol,
-            "AES": usmAesCfb128Protocol,
-        }.get(data.get(CONF_PRIV_PROTOCOL, "DES"), usmDESPrivProtocol),
+    engine = hl.SnmpEngine()
+    mib_view = view.MibViewController(
+        engine.message_dispatcher.mib_instrum_controller.get_mib_builder()
     )
+    engine.cache["mibViewController"] = mib_view
+    mib_view.mibBuilder.load_modules()
+    return engine
 
 
-async def _make_target(imports: tuple, host: str) -> Any:
-    """Create a UdpTransportTarget; engine is passed in from outside."""
-    _, _, UdpTransportTarget, *_ = imports
-    return await UdpTransportTarget.create(
-        (host, SNMP_PORT), timeout=SNMP_TIMEOUT, retries=SNMP_RETRIES
-    )
+class WDNasClient:
+    """Stateful SNMP client: one engine/target per config entry.
+
+    Keeps the previous counter sample so throughput rates can be derived.
+    """
+
+    def __init__(self, data: dict) -> None:
+        self._snmp = _get_snmp_imports()
+        self._hl = self._snmp["hlapi"]
+        self._host = sanitize_host(data["host"])
+        self._auth = self._build_auth(data)
+        self._engine = _create_engine(self._hl)
+        self._target: Any = None
+        self._prev_counters: tuple[float, int, int] | None = None
+
+    # -- builders ---------------------------------------------------------
+
+    def _build_auth(self, data: dict) -> Any:
+        hl = self._hl
+        if data.get(CONF_SNMP_VERSION, SNMP_VERSION_V2C) == SNMP_VERSION_V2C:
+            return hl.CommunityData(data.get(CONF_COMMUNITY, "public"), mpModel=1)
+        return hl.UsmUserData(
+            data[CONF_USERNAME],
+            authKey=data.get(CONF_AUTH_PASSWORD) or None,
+            privKey=data.get(CONF_PRIV_PASSWORD) or None,
+            authProtocol={
+                "MD5": hl.usmHMACMD5AuthProtocol,
+                "SHA": hl.usmHMACSHAAuthProtocol,
+            }.get(data.get(CONF_AUTH_PROTOCOL, "MD5"), hl.usmHMACMD5AuthProtocol),
+            privProtocol={
+                "DES": hl.usmDESPrivProtocol,
+                "AES": hl.usmAesCfb128Protocol,
+            }.get(data.get(CONF_PRIV_PROTOCOL, "DES"), hl.usmDESPrivProtocol),
+        )
+
+    async def _get_target(self) -> Any:
+        if self._target is None:
+            try:
+                self._target = await self._hl.UdpTransportTarget.create(
+                    (self._host, SNMP_PORT), timeout=SNMP_TIMEOUT, retries=SNMP_RETRIES
+                )
+            except Exception as exc:
+                raise CannotConnect(f"Could not create SNMP transport: {exc}") from exc
+        return self._target
+
+    def close(self) -> None:
+        """Release the UDP transport of this engine."""
+        try:
+            self._engine.close_dispatcher()
+        except Exception:  # noqa: BLE001 - best effort on unload
+            pass
+
+    def _value(self, val: Any) -> str | None:
+        if isinstance(val, self._snmp["missing"]):
+            return None
+        return str(val)
+
+    # -- primitives -------------------------------------------------------
+
+    async def get_many(self, oids: list[str], strict: bool = False) -> dict[str, str | None]:
+        """GET many OIDs in chunks; missing OIDs map to None.
+
+        With strict=True a transport/auth error raises instead of being logged.
+        """
+        hl = self._hl
+        target = await self._get_target()
+        out: dict[str, str | None] = {}
+        for i in range(0, len(oids), GET_CHUNK):
+            chunk = oids[i:i + GET_CHUNK]
+            try:
+                err_ind, err_status, _, var_binds = await asyncio.wait_for(
+                    hl.get_cmd(
+                        self._engine, self._auth, target, hl.ContextData(),
+                        *[hl.ObjectType(hl.ObjectIdentity(o)) for o in chunk],
+                    ),
+                    timeout=(SNMP_TIMEOUT + 1) * (SNMP_RETRIES + 1),
+                )
+            except asyncio.TimeoutError as exc:
+                raise CannotConnect("SNMP request timed out") from exc
+            if err_ind:
+                msg = str(err_ind)
+                if any(k in msg.lower() for k in ("digest", "unknown user", "decrypt", "authorization")):
+                    raise InvalidAuth(msg)
+                raise CannotConnect(msg)
+            if err_status:
+                if strict:
+                    raise InvalidAuth(str(err_status))
+                _LOGGER.debug("SNMP error status for %s: %s", chunk, err_status)
+                out.update({o: None for o in chunk})
+                continue
+            for oid, val in var_binds:
+                out[str(oid)] = self._value(val)
+        return out
+
+    async def walk(self, column: str) -> dict[str, str]:
+        """GETBULK-walk one table column; return {row_index: value}."""
+        hl = self._hl
+        target = await self._get_target()
+        prefix = column + "."
+        result: dict[str, str] = {}
+        current = column
+        for _ in range(MAX_WALK_ROUNDS):
+            try:
+                err_ind, err_status, _, var_binds = await asyncio.wait_for(
+                    hl.bulk_cmd(
+                        self._engine, self._auth, target, hl.ContextData(),
+                        0, BULK_REPS, hl.ObjectType(hl.ObjectIdentity(current)),
+                    ),
+                    timeout=(SNMP_TIMEOUT + 1) * (SNMP_RETRIES + 1),
+                )
+            except asyncio.TimeoutError:
+                _LOGGER.debug("Walk timeout for %s", column)
+                break
+            if err_ind or err_status or not var_binds:
+                break
+            done = False
+            for var_bind in var_binds:
+                oid, val = var_bind[0], var_bind[1]
+                oid_str = str(oid)
+                if not oid_str.startswith(prefix) or isinstance(val, self._snmp["missing"]):
+                    done = True
+                    break
+                result[oid_str[len(prefix):]] = str(val)
+                current = oid_str
+            if done:
+                break
+        return result
+
+    # -- high level -------------------------------------------------------
+
+    async def test_connection(self) -> None:
+        """Raise CannotConnect / InvalidAuth if the NAS can't be queried."""
+        res = await self.get_many([OID_SYS_UPTIME], strict=True)
+        if res.get(OID_SYS_UPTIME) is None:
+            raise CannotConnect("sysUpTime not readable")
+
+    async def async_update(self, sensors: list[dict]) -> dict[str, Any]:
+        """Fetch everything and return a dict keyed by sensor key."""
+        scalar = [s for s in sensors if s.get("oid")]
+        extra_oids = sorted({o for s in sensors for o in s.get("attr_oids", {}).values()})
+        oids = sorted(
+            {s["oid"] for s in scalar} | set(extra_oids) | set(EXTRA_OIDS.values())
+            | {OID_HR_UPTIME, OID_SYS_UPTIME}
+        )
+
+        raw = await self.get_many(oids)
+        if all(v is None for v in raw.values()):
+            raise CannotConnect("NAS returned no data")
+
+        result: dict[str, Any] = {"_raw": raw}
+        for s in scalar:
+            result[s["key"]] = _apply_transform(s.get("transform"), raw.get(s["oid"]))
+        for key, oid in EXTRA_OIDS.items():
+            result[key] = raw.get(oid)
+
+        storage, disks, procs = await asyncio.gather(
+            self._fetch_storage(), self._fetch_disks(), self.walk(HR_SWRUN_NAME),
+        )
+        result["_storage"] = storage
+        result["_disks"] = disks
+        result["_services"] = _services_from_procs(procs.values())
+        result["process_count"] = result.get("process_count") or (len(procs) or None)
+
+        _compute_derived(result, raw, storage)
+        self._compute_rates(result)
+        return result
+
+    async def _fetch_storage(self) -> list[dict]:
+        descr, units, size, used = await asyncio.gather(
+            self.walk(HR_STORAGE_DESCR), self.walk(HR_STORAGE_UNITS),
+            self.walk(HR_STORAGE_SIZE), self.walk(HR_STORAGE_USED),
+        )
+        rows = []
+        for idx, name in descr.items():
+            try:
+                unit = int(units.get(idx, 0))
+                rows.append({
+                    "index": idx,
+                    "descr": name,
+                    "size_bytes": int(size.get(idx, 0)) * unit,
+                    "used_bytes": int(used.get(idx, 0)) * unit,
+                })
+            except ValueError:
+                continue
+        return rows
+
+    async def _fetch_disks(self) -> list[dict]:
+        indices = await self.walk(WD_DISK_COL_NUM)
+        if not indices:
+            return []
+        vendors, models, serials, temps, caps, statuses = await asyncio.gather(
+            self.walk(WD_DISK_COL_VENDOR), self.walk(WD_DISK_COL_MODEL),
+            self.walk(WD_DISK_COL_SERIAL), self.walk(WD_DISK_COL_TEMPERATURE),
+            self.walk(WD_DISK_COL_CAPACITY), self.walk(WD_DISK_COL_STATUS),
+        )
+        disks = []
+        for idx in sorted(indices, key=lambda x: int(x) if x.isdigit() else x):
+            status_raw = statuses.get(idx)
+            disks.append({
+                "index":       idx,
+                "vendor":      vendors.get(idx, "").strip(),
+                "model":       models.get(idx, "").strip(),
+                "serial":      serials.get(idx, "").strip(),
+                "temperature": _tf_wd_temperature(temps.get(idx, "")),
+                "capacity_gb": _tf_wd_disk_capacity_gb(caps.get(idx, "")),
+                # The status column is not implemented on firmware 5.x:
+                # report None instead of inventing "Normal".
+                "status": DISK_STATUS_MAP.get(status_raw, status_raw) if status_raw else None,
+            })
+        return disks
+
+    def _compute_rates(self, result: dict) -> None:
+        """Derive Mbit/s from the 64-bit octet counters."""
+        rx, tx = result.get("network_in"), result.get("network_out")
+        now = time.monotonic()
+        rate_in = rate_out = None
+        if rx is not None and tx is not None:
+            rx, tx = int(rx), int(tx)
+            if self._prev_counters:
+                t0, rx0, tx0 = self._prev_counters
+                dt = now - t0
+                if dt > 0 and rx >= rx0 and tx >= tx0:
+                    rate_in = round((rx - rx0) * 8 / dt / 1_000_000, 2)
+                    rate_out = round((tx - tx0) * 8 / dt / 1_000_000, 2)
+            self._prev_counters = (now, rx, tx)
+        result["network_in_rate"] = rate_in
+        result["network_out_rate"] = rate_out
 
 
 # ---------------------------------------------------------------------------
-# SNMP connectivity test
+# Derived values
+# ---------------------------------------------------------------------------
+
+def _services_from_procs(names: Any) -> dict[str, bool]:
+    running = {str(n).strip() for n in names}
+    return {
+        key: any(p in running for p in svc["processes"])
+        for key, svc in SERVICES.items()
+    }
+
+
+def _main_volume(storage: list[dict]) -> dict | None:
+    """Largest data volume mounted below /mnt/HD/ (e.g. /mnt/HD/HD_a2)."""
+    vols = [r for r in storage if r["descr"].startswith("/mnt/HD/")]
+    return max(vols, key=lambda r: r["size_bytes"]) if vols else None
+
+
+def _compute_derived(result: dict, raw: dict, storage: list[dict]) -> None:
+    gib = 1024 ** 3
+
+    # HR-MIB data volume: real allocation units instead of a hard-coded index.
+    vol = _main_volume(storage)
+    result["volume_total"] = round(vol["size_bytes"] / gib, 2) if vol else None
+    result["volume_used"] = round(vol["used_bytes"] / gib, 2) if vol else None
+
+    # WD volume table values
+    total, free = result.get("volume_total_wd"), result.get("volume_free_wd")
+    if total is not None and free is not None:
+        used = round(total - free, 2)
+        result["volume_used_wd"] = used
+        result["volume_used_percent_wd"] = round(used / total * 100, 1) if total else None
+    else:
+        result["volume_used_wd"] = result["volume_used_percent_wd"] = None
+
+    # CPU: average of all cores
+    cores = [v for k, v in result.items() if k.startswith("cpu_core") and isinstance(v, (int, float))]
+    result["cpu_usage"] = round(sum(cores) / len(cores), 1) if cores else None
+
+    # RAM: "used" without buffers/cache, like `free` shows it
+    mem_total = _safe_float(result.get("_mem_total_kib"))
+    mem_free = _safe_float(result.get("_mem_avail_kib"))
+    buffers = _safe_float(result.get("_mem_buffer_kib")) or 0
+    cached = _safe_float(result.get("_mem_cached_kib")) or 0
+    if mem_total and mem_free is not None:
+        available = mem_free + buffers + cached
+        result["ram_available"] = round(available / 1024, 1)
+        result["ram_usage_percent"] = round((mem_total - available) / mem_total * 100, 1)
+    else:
+        result["ram_available"] = result["ram_usage_percent"] = None
+
+    swap_total, swap_used = result.get("swap_total"), result.get("swap_used")
+    result["swap_usage_percent"] = (
+        round(swap_used / swap_total * 100, 1) if swap_total and swap_used is not None else None
+    )
+
+    # Uptime: prefer host uptime (hrSystemUptime) over the snmpd agent uptime.
+    ticks = _safe_float(raw.get(OID_HR_UPTIME)) or _safe_float(raw.get(OID_SYS_UPTIME))
+    result["system_uptime"] = round(ticks / 100) if ticks is not None else None
+    if result["system_uptime"] is not None:
+        # Rounded to the minute so the timestamp doesn't jitter between polls.
+        boot = time.time() - result["system_uptime"]
+        result["last_boot"] = datetime.fromtimestamp(round(boot / 60) * 60, tz=timezone.utc)
+    else:
+        result["last_boot"] = None
+
+
+# ---------------------------------------------------------------------------
+# Backwards-compatible helpers used by the config flow
 # ---------------------------------------------------------------------------
 
 async def test_snmp_connection(data: dict) -> None:
-    """Test connectivity by reading sysUpTimeInstance."""
-    imports = _get_snmp_imports()
-    SnmpEngine, ContextData, UdpTransportTarget, ObjectType, ObjectIdentity, get_cmd, *_ = imports
-
-    host = sanitize_host(data["host"])
-    auth_data = _build_auth_data(imports, data)
-
+    """Test connectivity by reading sysUpTime."""
+    loop = asyncio.get_running_loop()
     try:
-        engine = SnmpEngine()
-        target = await _make_target(imports, host)
-        err_ind, err_status, _, _ = await asyncio.wait_for(
-            get_cmd(
-                engine, auth_data, target, ContextData(),
-                ObjectType(ObjectIdentity("1.3.6.1.2.1.1.3.0")),
-            ),
-            timeout=SNMP_TIMEOUT + 2,
-        )
+        client = await loop.run_in_executor(None, WDNasClient, data)
     except SnmpLibraryMissing:
         raise
-    except asyncio.TimeoutError as exc:
-        raise CannotConnect("SNMP connection timed out") from exc
     except Exception as exc:
         raise CannotConnect(str(exc)) from exc
-
-    if err_ind:
-        raise CannotConnect(str(err_ind))
-    if err_status:
-        raise InvalidAuth(str(err_status))
-
-
-# ---------------------------------------------------------------------------
-# SNMP table walk helper
-# ---------------------------------------------------------------------------
-
-async def walk_snmp_column(
-    engine: Any, auth_data: Any, target: Any, imports: tuple, column_oid: str
-) -> dict[str, str]:
-    """Walk one SNMP table column; return {row_index: value_string}."""
-    _, ContextData, _, ObjectType, ObjectIdentity, _, next_cmd, *_ = imports
-
-    result: dict[str, str] = {}
-    current_oid = column_oid
-
-    for _ in range(MAX_WALK_ITERS):
-        try:
-            err_ind, err_status, _, var_binds = await asyncio.wait_for(
-                next_cmd(
-                    engine, auth_data, target, ContextData(),
-                    ObjectType(ObjectIdentity(current_oid)),
-                ),
-                timeout=SNMP_TIMEOUT + 2,
-            )
-        except Exception as exc:
-            _LOGGER.debug("Walk error for %s: %s", current_oid, exc)
-            break
-
-        if err_ind or err_status or not var_binds:
-            break
-
-        oid_str = str(var_binds[0][0])
-        val_str = str(var_binds[0][1])
-
-        if not oid_str.startswith(column_oid + "."):
-            break
-
-        result[oid_str[len(column_oid) + 1:]] = val_str
-        current_oid = oid_str
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Dynamic disk table
-# ---------------------------------------------------------------------------
-
-async def fetch_disk_table(
-    engine: Any, auth_data: Any, target: Any, imports: tuple, _data: dict
-) -> list[dict]:
-    """Fetch WD disk table.
-
-    Capacity raw value: '4000 GB.' -> parse to float GB, store as GB.
-    Temperature raw value: 'Centigrade:34' -> extract integer.
-    Status raw value: '0' -> map via DISK_STATUS_MAP.
-    """
-    from .const import (
-        WD_DISK_COL_NUM, WD_DISK_COL_VENDOR, WD_DISK_COL_MODEL,
-        WD_DISK_COL_SERIAL, WD_DISK_COL_TEMPERATURE,
-        WD_DISK_COL_CAPACITY, WD_DISK_COL_STATUS, DISK_STATUS_MAP,
-    )
-
-    indices = await walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_NUM)
-    if not indices:
-        return []
-
-    vendors, models, serials, temps, caps, statuses = await asyncio.gather(
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_VENDOR),
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_MODEL),
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_SERIAL),
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_TEMPERATURE),
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_CAPACITY),
-        walk_snmp_column(engine, auth_data, target, imports, WD_DISK_COL_STATUS),
-    )
-
-    disks = []
-    for idx in sorted(indices, key=lambda x: int(x) if x.isdigit() else x):
-        cap_gb = _tf_wd_disk_capacity_gb(caps.get(idx, ""))
-        disks.append({
-            "index":       idx,
-            "vendor":      vendors.get(idx, ""),
-            "model":       models.get(idx, ""),
-            "serial":      serials.get(idx, ""),
-            "temperature": _tf_wd_temperature(temps.get(idx, "")),
-            "capacity_gb": cap_gb,
-            "status":      DISK_STATUS_MAP.get(statuses.get(idx, "0"), statuses.get(idx, "0")),
-        })
-    return disks
-
-
-# ---------------------------------------------------------------------------
-# Main fetch entry point
-# ---------------------------------------------------------------------------
-
-async def fetch_snmp_data(data: dict, sensors: list, engine: Any = None) -> dict:
-    """Fetch all SNMP data; return dict keyed by sensor key.
-
-    A shared SnmpEngine can be passed in from the coordinator to be reused
-    across update cycles and avoid resource leaks.
-    Scalar GET requests are throttled to SNMP_CONCURRENCY simultaneous
-    requests to avoid overwhelming the WD NAS SNMP daemon.
-    """
-    imports = _get_snmp_imports()
-    SnmpEngine, ContextData, UdpTransportTarget, ObjectType, ObjectIdentity, get_cmd, *_ = imports
-
-    host      = sanitize_host(data["host"])
-    auth_data = _build_auth_data(imports, data)
-
-    # Use provided engine or create a temporary one
-    _own_engine = engine is None
-    if _own_engine:
-        engine = SnmpEngine()
-
     try:
-        target = await _make_target(imports, host)
-    except Exception as exc:
-        raise CannotConnect(f"Could not create SNMP transport: {exc}") from exc
-
-    semaphore = asyncio.Semaphore(SNMP_CONCURRENCY)
-
-    async def _fetch_one(sensor: dict) -> tuple[str, Any]:
-        oid       = sensor["oid"]
-        key       = sensor["key"]
-        transform = sensor.get("transform")
-        async with semaphore:
-            try:
-                err_ind, err_status, _, var_binds = await asyncio.wait_for(
-                    get_cmd(
-                        engine, auth_data, target, ContextData(),
-                        ObjectType(ObjectIdentity(oid)),
-                    ),
-                    timeout=SNMP_TIMEOUT + 2,
-                )
-            except asyncio.TimeoutError:
-                _LOGGER.warning("Timeout fetching OID %s (%s)", oid, key)
-                return key, None
-            except Exception as exc:
-                _LOGGER.warning("Exception fetching OID %s (%s): %s", oid, key, exc)
-                return key, None
-
-        if err_ind or err_status:
-            _LOGGER.warning("SNMP error for OID %s (%s): %s %s", oid, key, err_ind, err_status)
-            return key, None
-
-        raw = str(var_binds[0][1])
-        return key, _apply_transform(transform, raw)
-
-    # Fetch all scalar sensors that have an OID (skip computed)
-    scalar_sensors = [s for s in sensors if s.get("oid") and not s.get("computed")]
-    results = await asyncio.gather(*[_fetch_one(s) for s in scalar_sensors])
-    result: dict = {k: v for k, v in results}
-
-    # Compute derived WD volume values from already-fetched data
-    total_gib = result.get("volume_total_wd")
-    free_gib  = result.get("volume_free_wd")
-    if total_gib is not None and free_gib is not None:
-        used_gib = round(total_gib - free_gib, 2)
-        result["volume_used_wd"]         = used_gib
-        result["volume_used_percent_wd"] = round(used_gib / total_gib * 100, 1) if total_gib else None
-    else:
-        result["volume_used_wd"]         = None
-        result["volume_used_percent_wd"] = None
-
-    # Fetch disk table (volume walk removed – unused and wastes SNMP resources)
-    try:
-        result["_disks"] = await fetch_disk_table(engine, auth_data, target, imports, data)
-    except Exception as exc:
-        _LOGGER.warning("Disk table fetch failed: %s", exc)
-        result["_disks"] = []
-
-    result["_volumes"] = []
-
-    return result
+        await client.test_connection()
+    finally:
+        client.close()

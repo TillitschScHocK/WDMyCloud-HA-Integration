@@ -82,6 +82,8 @@ class WDEx2UltraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             clean_host = sanitize_host(user_input[CONF_HOST])
+            await self.async_set_unique_id(clean_host)
+            self._abort_if_unique_id_configured()
             data = {
                 CONF_SNMP_VERSION: SNMP_VERSION_V2C,
                 CONF_HOST: clean_host,
@@ -124,6 +126,8 @@ class WDEx2UltraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             clean_host = sanitize_host(user_input[CONF_HOST])
+            await self.async_set_unique_id(clean_host)
+            self._abort_if_unique_id_configured()
             data = {
                 CONF_SNMP_VERSION: SNMP_VERSION_V3,
                 CONF_HOST: clean_host,

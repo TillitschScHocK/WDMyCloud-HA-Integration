@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/hacs/integration"><img src="https://img.shields.io/badge/HACS-Custom-orange.svg" alt="HACS Custom" /></a>
-  <img src="https://img.shields.io/badge/version-1.0-blue" alt="Version" />
+  <img src="https://img.shields.io/badge/version-1.2.0-blue" alt="Version" />
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" />
 </p>
 
@@ -19,7 +19,7 @@
 
 - UI-based **Config Flow** setup (no `configuration.yaml`)
 - **SNMPv2c** and **SNMPv3** support
-- **30+ sensors** covering system, CPU, memory, disks, volume, network, and fan
+- **45+ sensors and service binary sensors** covering system, CPU, memory, disks, volume, network, and fan
 - Configurable **polling interval** (30 / 60 / 120 seconds)
 - Easy installation and updates via **HACS**
 
@@ -54,14 +54,25 @@
 
 | Category | Sensors | Unit |
 |---|---|---|
-| **System** | Uptime, Temperature, Process Count | s, °C, — |
-| **CPU** | CPU Core 1, CPU Core 2 | % |
-| **Memory** | RAM Total, Used, Buffer, Cache | MiB |
-| **Swap** | Swap Total, Used | MiB |
-| **Disks** | Disk 1 & 2 Capacity, Health, Temperature, Model, Vendor | GB, —, °C, —, — |
-| **Volume** | Volume Total, Used; Volume_1 Free, Used, Total Size, RAID Level, Used Percent | GiB, — |
-| **Network** | LAN Speed, LAN Status; Network In / Out (egiga0), In Discards, In Errors, Out Errors | Mbit/s, —, B, — |
+| **System** | Uptime, Last Boot, Temperature, Process Count, Active TCP Connections, Firmware Version | s, timestamp, °C, — |
+| **CPU** | CPU Usage, CPU Core 1, CPU Core 2, Load Average (1/5/15 min) | %, — |
+| **Memory** | RAM Usage, RAM Available, RAM Total, Used, Buffer, Cache | %, MiB |
+| **Swap** | Swap Usage, Swap Total, Used | %, MiB |
+| **Disks** | Disk 1 & 2 Capacity, Temperature (with model/serial attributes), Model, Vendor, Health\* | TB, °C, — |
+| **Volume** | Volume Total Size, Free, Used, Used Percent, RAID Level; Volume Total/Used (HR, disabled by default) | GiB, %, — |
+| **Network** | Download / Upload Rate, Network In / Out, LAN Speed, LAN Status, In Discards, In Errors, Out Errors | Mbit/s, B, — |
 | **Fan** | Fan Status | — |
+
+\* only if the firmware reports a disk status (firmware 5.x does not).
+
+### Binary sensors
+
+| Sensor | Meaning |
+|---|---|
+| **Fan** | Fan is spinning (the EX2 Ultra stops its fan when cool) |
+| **LAN Link** | Ethernet link is up |
+| **SMB / NFS / SSH / FTP Service, DLNA Media Server** | Service is running on the NAS |
+| **AFP Service, Plex Media Server, iTunes Server** | Same, disabled by default |
 
 ## Enabling SNMP on the NAS
 

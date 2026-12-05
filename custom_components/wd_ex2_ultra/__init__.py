@@ -10,35 +10,46 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, SENSORS
-from .snmp_helper import fetch_snmp_data, CannotConnect, SnmpLibraryMissing, _get_snmp_imports
+from .const import DOMAIN, CONF_HOST, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, SENSORS
+from .snmp_helper import (
+    CannotConnect,
+    InvalidAuth,
+    SnmpLibraryMissing,
+    WDNasClient,
+    sanitize_host,
+)
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
+
+type WDConfigEntry = ConfigEntry[DataUpdateCoordinator]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: WDConfigEntry) -> bool:
     """Set up WD EX2 Ultra from a config entry."""
+    # Entries created before 1.2 have no unique_id: adopt the host so the
+    # config flow can detect duplicates.
+    if entry.unique_id is None:
+        host = sanitize_host(entry.data[CONF_HOST])
+        if not any(e.unique_id == host for e in hass.config_entries.async_entries(DOMAIN)):
+            hass.config_entries.async_update_entry(entry, unique_id=host)
+
     scan_interval = entry.options.get(
         CONF_SCAN_INTERVAL,
         entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
     )
 
-    # Validate pysnmp availability early and cache imports once.
     try:
-        imports = _get_snmp_imports()
+        # Creating the SnmpEngine reads MIB files from disk: keep it off the loop.
+        client = await hass.async_add_executor_job(WDNasClient, dict(entry.data))
     except SnmpLibraryMissing as err:
         raise ConfigEntryNotReady(f"pysnmp not available: {err}") from err
-
-    # Create a single shared SnmpEngine for this config entry.
-    # Reusing it across update cycles avoids repeated resource allocation.
-    SnmpEngine = imports[0]
-    shared_engine = SnmpEngine()
+    entry.async_on_unload(client.close)
 
     async def _async_update_data() -> dict:
         try:
-            return await fetch_snmp_data(dict(entry.data), SENSORS, engine=shared_engine)
-        except (CannotConnect, SnmpLibraryMissing) as err:
+            return await client.async_update(SENSORS)
+        except (CannotConnect, InvalidAuth) as err:
             raise UpdateFailed(f"SNMP update failed: {err}") from err
         except Exception as err:
             _LOGGER.exception("Unexpected error during SNMP update")
@@ -47,33 +58,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
+        config_entry=entry,
         name=DOMAIN,
         update_method=_async_update_data,
         update_interval=timedelta(seconds=scan_interval),
     )
 
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except Exception as exc:
-        host = entry.data.get("host", "unknown")
-        raise ConfigEntryNotReady(f"Unable to connect to {host}: {exc}") from exc
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await coordinator.async_config_entry_first_refresh()
+    entry.runtime_data = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-
     return True
 
 
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_update_listener(hass: HomeAssistant, entry: WDConfigEntry) -> None:
     """Reload entry when options are updated."""
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: WDConfigEntry) -> bool:
     """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
