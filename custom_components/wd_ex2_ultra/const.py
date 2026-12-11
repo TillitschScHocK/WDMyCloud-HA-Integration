@@ -121,6 +121,9 @@ WD_OID_VOL_NAME   = WD_NAS_AGENT + ".9.1.2.1"
 WD_OID_VOL_FSTYPE = WD_NAS_AGENT + ".9.1.3.1"
 OID_SYS_DESCR     = "1.3.6.1.2.1.1.1.0"
 OID_IF_MAC        = "1.3.6.1.2.1.2.2.1.6.2"
+OID_IF_IN_OCTETS  = "1.3.6.1.2.1.31.1.1.1.6.2"   # ifHCInOctets (egiga0)
+OID_IF_OUT_OCTETS = "1.3.6.1.2.1.31.1.1.1.10.2"  # ifHCOutOctets (egiga0)
+UCD_CPU_IDLE      = "1.3.6.1.4.1.2021.11.11.0"   # ssCpuIdle (%)
 
 # UCD-SNMP-MIB (net-snmp) memory + load
 UCD_MEM_TOTAL     = "1.3.6.1.4.1.2021.4.5.0"   # memTotalReal (KiB)
@@ -138,6 +141,7 @@ EXTRA_OIDS = {
     "_hostname":       WD_OID_HOSTNAME,
     "_sys_descr":      OID_SYS_DESCR,
     "_mac":            OID_IF_MAC,
+    "_cpu_idle":       UCD_CPU_IDLE,
 }
 
 # NAS services detected through hrSWRunName (running process list).
@@ -177,7 +181,8 @@ SENSORS = [
     {
         "key": "cpu_core1",
         "name": "CPU Core 1",
-        "oid": HR_PROCESSOR_LOAD + ".196608",
+        "oid": None,
+        "computed": True,
         "unit": "%",
         "icon": "mdi:cpu-64-bit",
         "device_class": None,
@@ -186,7 +191,8 @@ SENSORS = [
     {
         "key": "cpu_core2",
         "name": "CPU Core 2",
-        "oid": HR_PROCESSOR_LOAD + ".196609",
+        "oid": None,
+        "computed": True,
         "unit": "%",
         "icon": "mdi:cpu-64-bit",
         "device_class": None,
@@ -266,6 +272,8 @@ SENSORS = [
         "icon": "mdi:format-list-numbered",
         "device_class": None,
         "state_class": "measurement",
+        "transform": "int",
+        "precision": 0,
     },
     # --- HR-MIB main data volume (largest /mnt/HD/* entry, real alloc units) ---
     {
@@ -353,6 +361,8 @@ SENSORS = [
         "icon": "mdi:download-network",
         "device_class": "data_size",
         "state_class": "total_increasing",
+        "transform": "int",
+        "precision": 0,
     },
     {
         "key": "network_out",
@@ -362,6 +372,8 @@ SENSORS = [
         "icon": "mdi:upload-network",
         "device_class": "data_size",
         "state_class": "total_increasing",
+        "transform": "int",
+        "precision": 0,
     },
     {
         "key": "network_speed",
@@ -393,6 +405,8 @@ SENSORS = [
         "icon": "mdi:alert-network",
         "device_class": None,
         "state_class": "total_increasing",
+        "transform": "int",
+        "precision": 0,
     },
     {
         "key": "network_in_errors",
@@ -403,6 +417,8 @@ SENSORS = [
         "icon": "mdi:network-off",
         "device_class": None,
         "state_class": "total_increasing",
+        "transform": "int",
+        "precision": 0,
     },
     {
         "key": "network_out_errors",
@@ -413,6 +429,8 @@ SENSORS = [
         "icon": "mdi:network-off",
         "device_class": None,
         "state_class": "total_increasing",
+        "transform": "int",
+        "precision": 0,
     },
     # --- WD-specific scalars ---
     {
@@ -537,6 +555,8 @@ SENSORS = [
         "icon": "mdi:lan-connect",
         "device_class": None,
         "state_class": "measurement",
+        "transform": "int",
+        "precision": 0,
     },
     {
         "key": "last_boot",

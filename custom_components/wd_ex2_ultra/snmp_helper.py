@@ -27,7 +27,8 @@ from .const import (
     WD_DISK_COL_SERIAL, WD_DISK_COL_TEMPERATURE,
     WD_DISK_COL_CAPACITY, WD_DISK_COL_STATUS,
     HR_STORAGE_DESCR, HR_STORAGE_UNITS, HR_STORAGE_SIZE, HR_STORAGE_USED,
-    HR_SWRUN_NAME, OID_HR_UPTIME, OID_SYS_UPTIME,
+    HR_SWRUN_NAME, HR_PROCESSOR_LOAD, OID_HR_UPTIME, OID_SYS_UPTIME,
+    OID_IF_IN_OCTETS, OID_IF_OUT_OCTETS,
     SERVICES, EXTRA_OIDS,
 )
 
@@ -39,6 +40,7 @@ SNMP_PORT       = 161
 GET_CHUNK       = 10    # OIDs per GET PDU (keeps PDUs small for the NAS)
 BULK_REPS       = 25    # max-repetitions per GETBULK
 MAX_WALK_ROUNDS = 20    # hard stop for one table walk
+RATE_PRIME_SECONDS = 3  # first poll: gap between two counter samples
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +123,11 @@ def _tf_kib_to_mib(raw: str) -> float | None:
     return round(v / 1024, 1) if v is not None else None
 
 
+def _tf_int(raw: str) -> int | None:
+    v = _safe_float(raw)
+    return int(v) if v is not None else None
+
+
 def _tf_bps_to_mbit(raw: str) -> float | None:
     v = _safe_float(raw)
     return round(v / 1_000_000, 1) if v is not None else None
@@ -188,6 +195,7 @@ _TRANSFORMS = {
     "wd_disk_capacity_gb":   _tf_wd_disk_capacity_gb,
     "wd_raid_level_map":     _tf_wd_raid_level_map,
     "string":                lambda raw: str(raw).strip() or None,
+    "int":                   _tf_int,
 }
 
 
@@ -309,8 +317,14 @@ class WDNasClient:
             if err_status:
                 if strict:
                     raise InvalidAuth(str(err_status))
-                _LOGGER.debug("SNMP error status for %s: %s", chunk, err_status)
-                out.update({o: None for o in chunk})
+                # SNMPv1-style agents or restricted v3 views fail the whole PDU
+                # when one OID is not readable: retry the chunk one OID at a time.
+                _LOGGER.debug("SNMP error status for %s: %s, retrying singly", chunk, err_status)
+                if len(chunk) == 1:
+                    out[chunk[0]] = None
+                else:
+                    for oid in chunk:
+                        out.update(await self.get_many([oid]))
                 continue
             for oid, val in var_binds:
                 out[str(oid)] = self._value(val)
@@ -377,15 +391,26 @@ class WDNasClient:
         for key, oid in EXTRA_OIDS.items():
             result[key] = raw.get(oid)
 
-        storage, disks, procs = await asyncio.gather(
+        storage, disks, procs, cpu_loads = await asyncio.gather(
             self._fetch_storage(), self._fetch_disks(), self.walk(HR_SWRUN_NAME),
+            self.walk(HR_PROCESSOR_LOAD),
         )
+        # CPU cores: discovered by walking hrProcessorLoad instead of fixed indices.
+        loads = [
+            _safe_float(cpu_loads[idx])
+            for idx in sorted(cpu_loads, key=lambda x: int(x) if x.isdigit() else 0)
+        ]
+        for n in range(1, 3):
+            result[f"cpu_core{n}"] = loads[n - 1] if len(loads) >= n else None
+        result["_cpu_loads"] = loads
         result["_storage"] = storage
         result["_disks"] = disks
         result["_services"] = _services_from_procs(procs.values())
         result["process_count"] = result.get("process_count") or (len(procs) or None)
 
         _compute_derived(result, raw, storage)
+        if self._prev_counters is None:
+            await self._prime_counters(result)
         self._compute_rates(result)
         return result
 
@@ -432,6 +457,23 @@ class WDNasClient:
                 "status": DISK_STATUS_MAP.get(status_raw, status_raw) if status_raw else None,
             })
         return disks
+
+    async def _prime_counters(self, result: dict) -> None:
+        """Take a first counter sample a few seconds earlier than `result`."""
+        if result.get("network_in") is None:
+            return
+        first = await self.get_many([OID_IF_IN_OCTETS, OID_IF_OUT_OCTETS])
+        rx, tx = _safe_float(first.get(OID_IF_IN_OCTETS)), _safe_float(first.get(OID_IF_OUT_OCTETS))
+        if rx is None or tx is None:
+            return
+        t0 = time.monotonic()
+        await asyncio.sleep(RATE_PRIME_SECONDS)
+        again = await self.get_many([OID_IF_IN_OCTETS, OID_IF_OUT_OCTETS])
+        rx1, tx1 = _safe_float(again.get(OID_IF_IN_OCTETS)), _safe_float(again.get(OID_IF_OUT_OCTETS))
+        if rx1 is None or tx1 is None:
+            return
+        self._prev_counters = (t0, int(rx), int(tx))
+        result["network_in"], result["network_out"] = int(rx1), int(tx1)
 
     def _compute_rates(self, result: dict) -> None:
         """Derive Mbit/s from the 64-bit octet counters."""
@@ -486,9 +528,15 @@ def _compute_derived(result: dict, raw: dict, storage: list[dict]) -> None:
     else:
         result["volume_used_wd"] = result["volume_used_percent_wd"] = None
 
-    # CPU: average of all cores
-    cores = [v for k, v in result.items() if k.startswith("cpu_core") and isinstance(v, (int, float))]
-    result["cpu_usage"] = round(sum(cores) / len(cores), 1) if cores else None
+    # CPU: average of all cores, falling back to UCD ssCpuIdle.
+    cores = [v for v in result.get("_cpu_loads", []) if v is not None]
+    idle = _safe_float(result.get("_cpu_idle"))
+    if cores:
+        result["cpu_usage"] = round(sum(cores) / len(cores), 1)
+    elif idle is not None:
+        result["cpu_usage"] = round(100 - idle, 1)
+    else:
+        result["cpu_usage"] = None
 
     # RAM: "used" without buffers/cache, like `free` shows it
     mem_total = _safe_float(result.get("_mem_total_kib"))

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.1] – 2026-12-11
+
+### Fixed
+
+- **CPU Core 1/2 and CPU Usage could stay unknown.** CPU cores are now discovered by walking `hrProcessorLoad` instead of using fixed indices, and CPU Usage falls back to the UCD `ssCpuIdle` value.
+- **Download / Upload Rate were unknown after every restart** until the second poll. The first poll now takes two counter samples a few seconds apart.
+- **One unreadable OID could blank a whole batch of sensors** on agents that fail the entire request (SNMPv1-style errors, restricted SNMPv3 views). Such requests are now retried one OID at a time.
+- **Counters showed decimals** (e.g. `2,464,133.0`). Network In/Out, discards, errors, process count and TCP connections are now integers.
+
+---
+
 ## [1.3.0] – 2026-12-05
 
 ### Fixed
